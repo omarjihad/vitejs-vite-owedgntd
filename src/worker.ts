@@ -3,12 +3,13 @@ import { DurableObject } from "cloudflare:workers";
 import { Bot } from "grammy";
 import type { Update, UserFromGetMe } from "grammy/types";
 import resvg from "@resvg/resvg-wasm/index_bg.wasm";
-import { setupCanvas } from "./canvas.js";
-import { config, loadConfig } from "./config.js";
+import { createCanvas, draw, loadImage, setupCanvas } from "./canvas.js";
+import { config, LEVELS, loadConfig } from "./config.js";
 import { createTables, getMeta, setMeta, useDb } from "./db.js";
 import { Game } from "./game.js";
 import { expireChallenge, registerHandlers, type BotRoom, type PendingChallenge } from "./handlers.js";
-import { useAssets } from "./validator.js";
+import { renderTurn } from "./render/turn.js";
+import { inDictionary, useAssets } from "./validator.js";
 
 interface Env {
   DB: D1Database;
@@ -33,6 +34,32 @@ export class GameRoom extends DurableObject<Env> implements BotRoom {
   private chatId = 0;
   private ready?: Promise<void>;
 
+  private canvas() {
+    return setupCanvas(resvg, async (name) => {
+      const res = await this.env.ASSETS.fetch(`https://assets/fonts/${name}.ttf`);
+      if (!res.ok) throw new Error(`خط ناقص: ${name}`);
+      return new Uint8Array(await res.arrayBuffer());
+    });
+  }
+
+  /** فحص بدون تيليجرام: صورة دور تجريبية، والقاموس */
+  async check(): Promise<{ png: Uint8Array; words: boolean[] }> {
+    prepare(this.env);
+    await this.canvas();
+    const c = await draw(() => {
+      const k = createCanvas(256, 256);
+      const x = k.getContext("2d");
+      x.fillStyle = "#6ec9cb";
+      x.fillRect(0, 0, 256, 256);
+      return loadImage(k.toBuffer("image/png"));
+    });
+    const [level] = LEVELS;
+    const png = await draw(() =>
+      renderTurn({ name: "علي 🔥 𝐀𝐋𝐈", avatar: c, letter: "أ", seconds: level.seconds, levelName: level.name, accent: level.color, number: 1 }),
+    );
+    return { png, words: await Promise.all(["طماطه", "اسد", "خفقثص"].map(inDictionary)) };
+  }
+
   private boot(chatId?: number, me?: UserFromGetMe): Promise<void> {
     return (this.ready ??= this.load(chatId, me).catch((e) => {
       this.ready = undefined;
@@ -42,11 +69,7 @@ export class GameRoom extends DurableObject<Env> implements BotRoom {
 
   private async load(chatId?: number, me?: UserFromGetMe) {
     prepare(this.env);
-    await setupCanvas(resvg, async (name) => {
-      const res = await this.env.ASSETS.fetch(`https://assets/fonts/${name}.ttf`);
-      if (!res.ok) throw new Error(`خط ناقص: ${name}`);
-      return new Uint8Array(await res.arrayBuffer());
-    });
+    await this.canvas();
     const s = this.ctx.storage;
     if (chatId !== undefined && me) await s.put({ chatId, me });
     const saved = await s.get(["chatId", "me", "game", "challenge"]);
@@ -179,6 +202,14 @@ export default {
         ctx.waitUntil(room.update(update, chat.id, auth.me).catch((e) => console.error("[Room]", String(e))));
       }
       return new Response("ok");
+    }
+    if (path === "/check") {
+      // المفتاح ينحط يدوياً بجدول meta وقت الفحص بس
+      useDb(env.DB);
+      const key = await getMeta("check_key").catch(() => null);
+      if (!key || key !== new URL(req.url).searchParams.get("key")) return new Response("not found", { status: 404 });
+      const { png, words } = await env.ROOM.get(env.ROOM.idFromName("check")).check();
+      return new Response(png, { headers: { "content-type": "image/png", "x-words": words.join() } });
     }
     if (path === "/") {
       const status = await connect(env).catch((e) => {

@@ -5,6 +5,7 @@
   "compatibility_date": "2026-10-01",
   "compatibility_flags": ["nodejs_compat"],
   "keep_vars": true,
+  "preview_urls": false,
   "build": { "command": "npm run build:assets" },
   "assets": { "directory": "./static", "binding": "ASSETS", "run_worker_first": true },
   "d1_databases": [{ "binding": "DB", "database_name": "tamreer-bot", "database_id": "428dc26f-3bab-4877-964e-7e96be8468e5" }],
