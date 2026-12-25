@@ -1,9 +1,11 @@
 import type { UserStats } from "./db.js";
 
 /** الأرقام الي نحتاجها لحساب الألقاب */
-export type TitleStats = Pick<
-  UserStats,
-  "gamesPlayed" | "wins" | "words" | "fastestMs" | "bestWinStreak" | "longestWordLen" | "bestWordsInGame" | "flawlessWins" | "bigWins"
+export type TitleStats = Partial<
+  Pick<
+    UserStats,
+    "gamesPlayed" | "wins" | "words" | "fastestMs" | "bestWinStreak" | "longestWordLen" | "bestWordsInGame" | "flawlessWins" | "bigWins"
+  >
 >;
 
 export interface Title {

@@ -2,12 +2,13 @@ import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
 import type { User } from "grammy/types";
 import { config, LEVELS } from "./config.js";
 import { getAvatar } from "./avatar.js";
-import { users, type UserStats } from "./db.js";
+import { draw } from "./canvas.js";
+import { getUser, rankOf, topUsers } from "./db.js";
 import { renderStats } from "./render/stats.js";
 import { renderTitles } from "./render/titles.js";
 import { earnedTitles, mainTitle, titleLabel, TITLES } from "./titles.js";
 import { cleanWord, isArabicWord, normalizeWord } from "./arabic.js";
-import { activeGames, displayName, escapeHtml, Game, mention } from "./game.js";
+import { displayName, escapeHtml, Game, mention, type Room } from "./game.js";
 import { inDictionary, isValidWord, setWord } from "./validator.js";
 
 const ADMIN_RIGHTS = "delete_messages+pin_messages+invite_users+manage_chat";
@@ -51,17 +52,28 @@ async function isChatAdmin(ctx: Context, userId: number): Promise<boolean> {
 }
 
 // ───────── التحدي 1 ضد 1 ─────────
-interface PendingChallenge {
+export interface PendingChallenge {
   challenger: { id: number; name: string };
   challengerUser: User;
   target: { id: number; name: string };
   messageId: number;
-  timer: NodeJS.Timeout;
+  deadline: number;
 }
-const pendingChallenges = new Map<number, PendingChallenge>();
+/** الغرفة مع التحدي الي ينتظر رد */
+export interface BotRoom extends Room {
+  challenge: PendingChallenge | null;
+  /** شغل يكمل بالخلفية بدون ما نعطل باقي الرسائل */
+  background(p: Promise<unknown>): void;
+}
+
+export async function expireChallenge(api: Context["api"], chatId: number, ch: PendingChallenge): Promise<void> {
+  await api
+    .editMessageText(chatId, ch.messageId, `⌛ ${mention(ch.target)} ما رد على تحدي ${mention(ch.challenger)}`, { parse_mode: "HTML" })
+    .catch(() => {});
+}
 const CHALLENGE_TIMEOUT_MS = 60_000;
 
-async function handleChallenge(ctx: Context): Promise<void> {
+async function handleChallenge(ctx: Context, room: BotRoom): Promise<void> {
   const msg = ctx.msg!;
   const chatId = ctx.chat!.id;
   const from = ctx.from!;
@@ -72,8 +84,8 @@ async function handleChallenge(ctx: Context): Promise<void> {
   if (!target) return void (await reply("⚔️ علمود تتحدى شخص، رد على رسالته واكتب <b>تحدي</b>"));
   if (target.is_bot) return void (await reply("🤖 ما تكدر تتحدى بوت"));
   if (target.id === from.id) return void (await reply("😅 ما تكدر تتحدى نفسك"));
-  if (activeGames.has(chatId)) return void (await reply("⚠️ في جولة شغالة هسه، انتظروا لحد ما تخلص"));
-  if (pendingChallenges.has(chatId)) return void (await reply("⚔️ في تحدي ثاني دا ينتظر رد"));
+  if (room.game) return void (await reply("⚠️ في جولة شغالة هسه، انتظروا لحد ما تخلص"));
+  if (room.challenge) return void (await reply("⚔️ في تحدي ثاني دا ينتظر رد"));
 
   const challenger = { id: from.id, name: displayName(from) };
   const opponent = { id: target.id, name: displayName(target) };
@@ -86,23 +98,21 @@ async function handleChallenge(ctx: Context): Promise<void> {
       link_preview_options: { is_disabled: true },
     },
   );
-  const timer = setTimeout(() => {
-    if (pendingChallenges.get(chatId)?.messageId !== sent.message_id) return;
-    pendingChallenges.delete(chatId);
-    ctx.api
-      .editMessageText(chatId, sent.message_id, `⌛ ${mention(opponent)} ما رد على تحدي ${mention(challenger)}`, {
-        parse_mode: "HTML",
-      })
-      .catch(() => {});
-  }, CHALLENGE_TIMEOUT_MS);
-  pendingChallenges.set(chatId, { challenger, challengerUser: from, target: opponent, messageId: sent.message_id, timer });
+  room.challenge = {
+    challenger,
+    challengerUser: from,
+    target: opponent,
+    messageId: sent.message_id,
+    deadline: Date.now() + CHALLENGE_TIMEOUT_MS,
+  };
+  room.save();
 }
 
 /** يدز بطاقة الإحصائيات كصورة */
 async function sendStats(ctx: Context): Promise<void> {
   const from = ctx.from!;
   const replyTo = ctx.msg ? { reply_parameters: { message_id: ctx.msg.message_id } } : {};
-  const s = await users.findOne({ _id: from.id });
+  const s = await getUser(from.id);
   if (!s || !s.gamesPlayed) {
     await ctx.reply(`📊 ${escapeHtml(displayName(from))}، بعدك ما لعبت ولا جولة! اكتب <b>جولة</b> بالمجموعة وابدي 🎮`, {
       parse_mode: "HTML",
@@ -111,16 +121,17 @@ async function sendStats(ctx: Context): Promise<void> {
     return;
   }
   const name = displayName(from);
-  const rank = (await users.countDocuments({ wins: { $gt: s.wins } })) + 1;
+  const rank = await rankOf(s.wins);
   const winRate = Math.round((s.wins / s.gamesPlayed) * 100);
   const avg = s.words ? (s.totalResponseMs / s.words / 1000).toFixed(1) : "—";
   const fastest = s.fastestMs != null ? (s.fastestMs / 1000).toFixed(1) : "—";
   const earned = earnedTitles(s);
   const main = mainTitle(s);
 
-  const image = renderStats({
+  const avatar = await getAvatar(ctx.api, from.id, name);
+  const image = await draw(() => renderStats({
     name,
-    avatar: await getAvatar(ctx.api, from.id, name),
+    avatar,
     title: main ? titleLabel(main) : null,
     titlesEarned: earned.length,
     titlesTotal: TITLES.length,
@@ -135,7 +146,7 @@ async function sendStats(ctx: Context): Promise<void> {
       { icon: "🔥", label: "أفضل سلسلة فوز", value: String(s.bestWinStreak ?? 0), color: "#ee7aae" },
       { icon: "💀", label: "مرات الإقصاء", value: String(s.eliminations), color: "#e8493f" },
     ],
-  });
+  }));
   const caption =
     `📊 إحصائيات ${mention({ id: from.id, name })}` +
     (s.longestWord ? `\n📏 أطول كلمة: <b>${escapeHtml(s.longestWord)}</b>` : "") +
@@ -147,13 +158,14 @@ async function sendStats(ctx: Context): Promise<void> {
 async function sendTitles(ctx: Context): Promise<void> {
   const from = ctx.from!;
   const name = displayName(from);
-  const stats = ((await users.findOne({ _id: from.id })) ?? {}) as UserStats;
+  const stats = (await getUser(from.id)) ?? {};
   const items = TITLES.map((t) => {
     const [current, target] = t.progress(stats);
     return { emoji: t.emoji, name: t.name, how: t.how, earned: current >= target, current, target };
   });
   const earned = items.filter((t) => t.earned).length;
-  const image = renderTitles(name, await getAvatar(ctx.api, from.id, name), items);
+  const avatar = await getAvatar(ctx.api, from.id, name);
+  const image = await draw(() => renderTitles(name, avatar, items));
   await ctx.replyWithPhoto(new InputFile(image, "titles.png"), {
     caption: `🏅 ألقاب ${mention({ id: from.id, name })}: ${earned} من ${TITLES.length}`,
     parse_mode: "HTML",
@@ -162,18 +174,18 @@ async function sendTitles(ctx: Context): Promise<void> {
 }
 
 async function leaderboardText(): Promise<string> {
-  const top = await users.find({ gamesPlayed: { $gt: 0 } }).sort({ wins: -1, words: -1 }).limit(10).toArray();
+  const top = await topUsers();
   if (!top.length) return "ماكو لاعبين بعد 🤷";
   const medals = ["🥇", "🥈", "🥉"];
   return (
     "🏆 <b>المتصدرين</b>\n\n" +
     top
-      .map((u, i) => `${medals[i] ?? `${i + 1}.`} ${mention({ id: u._id, name: u.name })} — ${u.wins} فوز`)
+      .map((u, i) => `${medals[i] ?? `${i + 1}.`} ${mention({ id: u.id, name: u.name })} — ${u.wins} فوز`)
       .join("\n")
   );
 }
 
-export function registerHandlers(bot: Bot) {
+export function registerHandlers(bot: Bot, room: BotRoom) {
   const priv = bot.chatType("private");
   const group = bot.chatType(["group", "supergroup"]);
 
@@ -203,7 +215,7 @@ export function registerHandlers(bot: Bot) {
 
   bot.hears(/^(الالقاب|الألقاب|القابي|ألقابي)$/, async (ctx, next) => {
     if (!ctx.from) return;
-    const game = ctx.chat && activeGames.get(ctx.chat.id);
+    const game = room.game;
     if (game?.isCurrentPlayer(ctx.from.id)) return next(); // دوره باللعب، نخليها تنحسب كلمة
     await sendTitles(ctx);
   });
@@ -217,7 +229,7 @@ export function registerHandlers(bot: Bot) {
     const key = normalizeWord(word);
 
     if (action === "افحص") {
-      const game = activeGames.get(ctx.chat.id);
+      const game = room.game;
       if (game && game.state !== "lobby" && game.state !== "ended") return; // ما نساعد أحد أثناء اللعب
       const ok = await isValidWord(key, word);
       await ctx.reply(ok ? `✅ «${escapeHtml(word)}» كلمة مقبولة` : `❌ «${escapeHtml(word)}» مو موجودة بالقاموس`, {
@@ -235,7 +247,7 @@ export function registerHandlers(bot: Bot) {
     await ctx.reply(
       valid
         ? `✅ تمت إضافة «${escapeHtml(word)}» للقاموس`
-        : `🗑 «${escapeHtml(word)}» صارت ممنوعة${inDictionary(key) ? " (كانت بالقاموس المدمج)" : ""}`,
+        : `🗑 «${escapeHtml(word)}» صارت ممنوعة${(await inDictionary(key)) ? " (كانت بالقاموس المدمج)" : ""}`,
       { parse_mode: "HTML" },
     );
   });
@@ -248,14 +260,12 @@ export function registerHandlers(bot: Bot) {
   group.on("message:text", async (ctx, next) => {
     const text = ctx.msg.text.trim();
     const chatId = ctx.chat.id;
-    const game = activeGames.get(chatId);
+    const game = room.game;
 
     // رسائل اللاعب الي دوره تنحسب كلمات حتى لو تشبه أمر (مثلاً «جولة» أو «ايقاف»)
     // وما ننتظر الفحص علمود ما نعطل باقي المجموعات
     if (game?.isCurrentPlayer(ctx.from.id)) {
-      void game
-        .handleMessage(ctx.from.id, ctx.msg.message_id, text)
-        .catch((e) => console.error("[Game] خطأ بمعالجة الرسالة:", e));
+      room.background(game.handleMessage(ctx.from.id, ctx.msg.message_id, text));
       return;
     }
 
@@ -270,18 +280,18 @@ export function registerHandlers(bot: Bot) {
           return;
         }
         const owner = { id: ctx.from.id, name: displayName(ctx.from) };
-        if (pendingChallenges.has(chatId)) {
+        if (room.challenge) {
           await ctx.reply("⚔️ في تحدي دا ينتظر رد، انتظروا شوية.");
           return;
         }
-        const g = new Game(ctx.api, chatId, owner);
+        const g = new Game(ctx.api, room, chatId, owner);
         g.addPlayer(ctx.from);
-        activeGames.set(chatId, g);
+        room.game = g;
         await g.sendModeChoice();
         return;
       }
       case "تحدي":
-        await handleChallenge(ctx);
+        await handleChallenge(ctx, room);
         return;
       case "احصائياتي":
         await sendStats(ctx);
@@ -306,7 +316,7 @@ export function registerHandlers(bot: Bot) {
   // ───────── الأزرار ─────────
   // اختيار نوع الجولة (فردي / فرق)
   bot.callbackQuery(/^g:mode:(solo|team)$/, async (ctx) => {
-    const game = ctx.chat ? activeGames.get(ctx.chat.id) : undefined;
+    const game = room.game;
     if (!game || game.state !== "lobby" || game.mode || ctx.callbackQuery.message?.message_id !== game.lobbyMessageId)
       return void (await ctx.answerCallbackQuery({ text: "هاي الرسالة منتهية ❌", show_alert: true }));
     if (ctx.from.id !== game.owner.id)
@@ -319,13 +329,13 @@ export function registerHandlers(bot: Bot) {
   // ردود التحدي
   bot.callbackQuery(/^ch:(yes|no)$/, async (ctx) => {
     const chatId = ctx.chat?.id;
-    const ch = chatId !== undefined ? pendingChallenges.get(chatId) : undefined;
+    const ch = room.challenge;
     if (!ch || ctx.callbackQuery.message?.message_id !== ch.messageId)
       return void (await ctx.answerCallbackQuery({ text: "هذا التحدي منتهي ❌", show_alert: true }));
     if (ctx.from.id !== ch.target.id)
       return void (await ctx.answerCallbackQuery({ text: "التحدي مو إلك ✋", show_alert: true }));
-    clearTimeout(ch.timer);
-    pendingChallenges.delete(chatId!);
+    room.challenge = null;
+    room.save();
 
     if (ctx.match[1] === "no") {
       await ctx.answerCallbackQuery({ text: "رفضت التحدي" });
@@ -336,26 +346,28 @@ export function registerHandlers(bot: Bot) {
         .catch(() => {});
       return;
     }
-    if (activeGames.has(chatId!)) {
+    if (room.game) {
       await ctx.answerCallbackQuery({ text: "في جولة شغالة هسه، جربوا بعدين", show_alert: true });
       await ctx.api.editMessageText(chatId!, ch.messageId, "⚠️ انلغى التحدي لأن بدأت جولة ثانية.").catch(() => {});
       return;
     }
     await ctx.answerCallbackQuery({ text: "⚔️ يلا نبدي!" });
-    const g = new Game(ctx.api, chatId!, { id: ch.challenger.id, name: ch.challenger.name }, "duel");
+    const g = new Game(ctx.api, room, chatId!, { id: ch.challenger.id, name: ch.challenger.name }, "duel");
     g.addPlayer(ch.challengerUser);
     g.addPlayer(ctx.from);
     g.lobbyMessageId = ch.messageId;
-    activeGames.set(chatId!, g);
-    void g.start().catch(async (e) => {
-      console.error("[Game] فشل بدء التحدي:", e);
-      await g.stop("البوت (صار خطأ)");
-    });
+    room.game = g;
+    room.background(
+      g.start().catch(async (e) => {
+        console.error("[Game] فشل بدء التحدي:", e);
+        await g.stop("البوت (صار خطأ)");
+      }),
+    );
   });
 
   // زر بطاقة التخطي
   bot.callbackQuery("g:skip", async (ctx) => {
-    const game = ctx.chat ? activeGames.get(ctx.chat.id) : undefined;
+    const game = room.game;
     if (!game) return void (await ctx.answerCallbackQuery({ text: "ماكو جولة شغالة", show_alert: true }));
     const error = await game.useSkip(ctx.from.id);
     await ctx.answerCallbackQuery(error ? { text: error, show_alert: true } : { text: "تم استخدام بطاقة التخطي 🃏" });
@@ -363,8 +375,7 @@ export function registerHandlers(bot: Bot) {
 
   bot.callbackQuery(/^g:(join|leave|start|repost)$/, async (ctx) => {
     const action = ctx.match[1];
-    const chatId = ctx.chat?.id;
-    const game = chatId !== undefined ? activeGames.get(chatId) : undefined;
+    const game = room.game;
     const msgId = ctx.callbackQuery.message?.message_id;
 
     if (!game || game.state !== "lobby" || (game.lobbyMessageId && msgId !== game.lobbyMessageId)) {
@@ -403,10 +414,12 @@ export function registerHandlers(bot: Bot) {
             show_alert: true,
           }));
         await ctx.answerCallbackQuery({ text: "يلا نبدي! 🚀" });
-        void game.start().catch(async (e) => {
-          console.error("[Game] فشل بدء الجولة:", e);
-          await game.stop("البوت (صار خطأ)");
-        });
+        room.background(
+          game.start().catch(async (e) => {
+            console.error("[Game] فشل بدء الجولة:", e);
+            await game.stop("البوت (صار خطأ)");
+          }),
+        );
         return;
       }
       case "repost": {

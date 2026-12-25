@@ -1,4 +1,4 @@
-import { createCanvas, type Image, type SKRSContext2D } from "@napi-rs/canvas";
+import { createCanvas, type Image, type SKRSContext2D } from "../canvas.js";
 import { config } from "../config.js";
 import { alpha, drawAvatar, fitName, font, ring, roundRect, rtlText, safeName, watermark } from "./common.js";
 
@@ -47,7 +47,7 @@ function drawLetter(ctx: SKRSContext2D, letter: string, cx: number, cy: number, 
 }
 
 /** الصورة الثانية: دور اللاعب + الوقت + الحرف */
-export function renderTurn(info: TurnInfo): Buffer {
+export function renderTurn(info: TurnInfo): Uint8Array {
   const S = 900;
   const accent = info.accent;
   const canvas = createCanvas(S, S);

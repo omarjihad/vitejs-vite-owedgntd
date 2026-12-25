@@ -36,34 +36,20 @@
 - الكلمة ما تتكرر بنفس الجولة.
 - ردود فعل البوت على رسالتك: ⚡/👍 كلمة صحيحة، 👎 كلمة غلط أو بحرف غلط (تكدر تحاول مرة ثانية ضمن الوقت)، 🤔 الكلمة مستخدمة قبل.
 
-## التشغيل
-المتطلبات: Node.js 20 أو أحدث، وقاعدة MongoDB (محلية أو Atlas).
+## التشغيل على Cloudflare
+النشر تلقائي: أي تعديل على فرع `cloudflare` ينبني وينزل وحده على Worker اسمه `tamreer-bot`.
 
-```bash
-npm install
-cp .env.example .env   # واملأ القيم
-npm run dev            # للتطوير
-# أو للإنتاج:
-npm run build && npm start
-```
+**أول مرة:** من لوحة Cloudflare ← `tamreer-bot` ← Settings ← Variables and Secrets، ضيف Secret اسمه `BOT_TOKEN` وبيه توكن البوت من @BotFather. البوت يربط نفسه وحده خلال دقيقة.
 
-### متغيرات البيئة
 | المتغير | الوصف |
 |---|---|
-| `BOT_TOKEN` | توكن البوت من @BotFather (**مطلوب**) |
-| `MONGODB_URI` / `MONGODB_DB` | رابط واسم قاعدة البيانات (**مطلوب**) |
-| `BOT_ADMIN_IDS` | رقم حسابك بتيليجرام (من @userinfobot) علمود تكدر تضيف وتحذف كلمات |
-| `BRAND_NAME` | الاسم الي يطلع أسفل الصور |
-| `MIN_PLAYERS` / `MAX_PLAYERS` / `TURNS_PER_LEVEL` | إعدادات اللعبة |
+| `BOT_TOKEN` | توكن البوت (**مطلوب**، ينحط كـ Secret باللوحة، مو بالكود) |
+| `BOT_ADMIN_IDS` | أرقام الحسابات الي تكدر تضيف وتحذف كلمات (بـ `wrangler.jsonc`) |
+| `BRAND_NAME` | الاسم الي يطلع بالصور (بـ `wrangler.jsonc`) |
+| `MIN_PLAYERS` / `MAX_PLAYERS` / `TURNS_PER_LEVEL` | إعدادات اللعبة (اختياري) |
 | `ANTHROPIC_API_KEY` / `AI_MODEL` | اختياري ومدفوع: فحص بالذكاء الاصطناعي للكلمات الي مو بالقاموس |
 
-## النشر مجاناً (Render + MongoDB Atlas)
-1. **القاعدة:** بـ [MongoDB Atlas](https://www.mongodb.com/atlas) سوّي Cluster مجاني (M0)، وبـ Network Access ضيف `0.0.0.0/0`، وانسخ رابط الاتصال.
-2. **الاستضافة:** بـ [render.com](https://render.com) اختار **New ← Web Service** واربطه بالمستودع، واختار الخطة **Free**:
-   - Build Command: `npm install && npm run build`
-   - Start Command: `npm start`
-   - وحط المتغيرات أعلاه بـ Environment.
-3. **خليه صاحي:** خدمة Render المجانية تنام إذا ما وصلها طلب لمدة 15 دقيقة. سوّي حساب مجاني بـ [UptimeRobot](https://uptimerobot.com) وضيف Monitor من نوع HTTP على رابط خدمتك (`https://اسم-خدمتك.onrender.com`) كل 5 دقايق.
+للتجربة على جهازك: `npm install` ثم حط `BOT_TOKEN` بملف `.dev.vars` ثم `npm run dev`.
 
 ### إعداد البوت بـ BotFather
 البوت لازم يشوف رسائل المجموعة علمود يقرأ الكلمات. يعني إما ترفعه **مشرف** (زر الإضافة بأمر `/start` يطلب صلاحية الإشراف تلقائياً)، أو تطفي **Group Privacy** من BotFather ← Bot Settings.
@@ -75,16 +61,19 @@ npm run preview   # يولد صور تجريبية بمجلد preview/
 
 ## هيكل المشروع
 ```
+wrangler.jsonc    إعدادات Cloudflare
 src/
-  index.ts        تشغيل البوت
+  worker.ts       نقطة الدخول: استقبال الرسائل، الربط بتيليجرام، وغرفة (Durable Object) لكل مجموعة
   config.ts       الإعدادات والمستويات
   handlers.ts     الأوامر والأزرار
-  game.ts         منطق الجولة (الانضمام، الأدوار، المؤقت، الإقصاء، الفائز)
+  game.ts         منطق الجولة (الانضمام، الأدوار، المؤقت، الإقصاء، الفائز، والحفظ)
   arabic.ts       توحيد الحروف والكلمات العربية
-  validator.ts    فحص الكلمات (ذاكرة ← MongoDB ← القاموس ← Claude اختياري)
+  validator.ts    فحص الكلمات (ذاكرة ← D1 ← القاموس ← Claude اختياري)
   avatar.ts       جلب صور حسابات تيليجرام
-  db.ts           اتصال MongoDB
-  render/         رسم الصور (lineup / turn / winner)
+  db.ts           قاعدة D1 (اللاعبين، الكلمات، الجولات)
+  canvas.ts       محرك الرسم: يحول أوامر الرسم إلى SVG ثم PNG
+  render/         تصاميم الصور
+scripts/build-assets.ts  يجهز الخطوط والقاموس قبل النشر
 assets/fonts/     خط Cairo (رخصة OFL)
 assets/words/     القاموس العربي المدمج + قوائم extra/ قابلة للتعديل (شوف SOURCE.md)
 ```

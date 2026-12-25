@@ -1,4 +1,4 @@
-import { createCanvas, type Image } from "@napi-rs/canvas";
+import { createCanvas, type Image } from "../canvas.js";
 import { config } from "../config.js";
 import { alpha, colors, drawAvatar, fitName, font, ring, roundRect, rtlText, safeName, watermark } from "./common.js";
 
@@ -14,7 +14,7 @@ export interface StatsCard {
 }
 
 /** بطاقة الإحصائيات: الصورة والاسم واللقب فوق، والأرقام بمربعات مرتبة جوه */
-export function renderStats(card: StatsCard): Buffer {
+export function renderStats(card: StatsCard): Uint8Array {
   const W = 1000;
   const pad = 50;
   const gap = 22;

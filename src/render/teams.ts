@@ -1,4 +1,4 @@
-import { createCanvas, type Image, type SKRSContext2D } from "@napi-rs/canvas";
+import { createCanvas, type Image, type SKRSContext2D } from "../canvas.js";
 import { config } from "../config.js";
 import { alpha, colors, drawAvatar, fitName, font, ring, roundRect, rtlText, safeName, watermark } from "./common.js";
 
@@ -14,7 +14,7 @@ export const TEAM_STYLE = [
 ] as const;
 
 /** صورة الفرق: الفريق الأول يمين والثاني يسار، وكل لاعب برقم دوره */
-export function renderTeams(teams: [TeamView, TeamView], levelName: string, accent: string): Buffer {
+export function renderTeams(teams: [TeamView, TeamView], levelName: string, accent: string): Uint8Array {
   const W = 1280;
   const pad = 40;
   const midGap = 90;
@@ -159,7 +159,7 @@ function drawStar(ctx: SKRSContext2D, cx: number, cy: number, outer: number, inn
 }
 
 /** صورة الفريق الفائز: نجم الفريق كبير بالنص مع نجمة، والباقين تحته */
-export function renderTeamWinner(team: TeamView, mvpIndex = -1): Buffer {
+export function renderTeamWinner(team: TeamView, mvpIndex = -1): Uint8Array {
   const W = 1200;
   const mvp = mvpIndex >= 0 ? team.players[mvpIndex] : null;
   const others = team.players.filter((_, i) => i !== mvpIndex);

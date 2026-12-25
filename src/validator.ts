@@ -1,58 +1,35 @@
 import Anthropic from "@anthropic-ai/sdk";
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import zlib from "node:zlib";
 import { config } from "./config.js";
-import { cleanWord, isArabicWord, normalizeWord } from "./arabic.js";
-import { words } from "./db.js";
+import { getWord, putWord } from "./db.js";
+import { SHARDS, shardOf } from "./shard.js";
 
 /**
  * فحص الكلمات (مجاني بالكامل بشكل افتراضي):
  * 1) ذاكرة مؤقتة داخل البرنامج (فورية)
- * 2) قاعدة MongoDB: الكلمات الي ضافها أو حذفها المشرفين، ونتائج الذكاء الاصطناعي السابقة
- * 3) القاموس العربي المدمج (~120 ألف كلمة، بدون إنترنت)
+ * 2) قاعدة D1: الكلمات الي ضافها أو حذفها المشرفين، ونتائج الذكاء الاصطناعي السابقة
+ * 3) القاموس العربي المدمج (~370 ألف كلمة) — ملفات static/w الي يجهزها scripts/build-assets.ts
  * 4) الذكاء الاصطناعي (Claude) — اختياري، بس إذا حطيت ANTHROPIC_API_KEY
  */
+let assets: Fetcher;
+export const useAssets = (a: Fetcher) => void (assets = a);
+const shards = new Map<number, Set<string>>();
 
-const wordsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../assets/words");
-const dictionary = new Set(
-  zlib.gunzipSync(fs.readFileSync(path.join(wordsDir, "ar.txt.gz"))).toString("utf8").split("\n"),
-);
-
-/**
- * القوائم الإضافية بمجلد assets/words/extra (أسماء، حيوانات، كلمات عراقية...).
- * ملفات نص عادية تكدر تعدلها وتضيف عليها: كلمات مفصولة بمسافات أو أسطر، والسطر الي يبدي بـ # ملاحظة.
- */
-function loadExtraLists(): number {
-  const dir = path.join(wordsDir, "extra");
-  let added = 0;
-  for (const file of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
-    if (!file.endsWith(".txt")) continue;
-    for (const line of fs.readFileSync(path.join(dir, file), "utf8").split("\n")) {
-      if (line.trim().startsWith("#")) continue;
-      for (const token of line.split(/\s+/)) {
-        const word = cleanWord(token);
-        if (!word || !isArabicWord(word)) continue;
-        const key = normalizeWord(word);
-        if (key.length < 2) continue;
-        if (!dictionary.has(key)) added++;
-        dictionary.add(key);
-        // الأسماء والكلمات بدون "ال" نضيفها وياها هم (مثلاً: زرافة ← الزرافة)
-        if (!key.startsWith("ال")) dictionary.add("ال" + key);
-      }
-    }
+export async function inDictionary(key: string): Promise<boolean> {
+  const id = shardOf(key);
+  let set = shards.get(id);
+  if (!set) {
+    const res = await assets.fetch(`https://assets/w/${id}.txt`);
+    if (!res.ok) throw new Error(`القاموس: ${res.status}`);
+    set = new Set((await res.text()).split("\n"));
+    if (shards.size >= SHARDS / 4) shards.delete(shards.keys().next().value!);
+    shards.set(id, set);
   }
-  return added;
+  return set.has(key);
 }
-const extra = loadExtraLists();
-console.log(`✔ القاموس: ${dictionary.size} كلمة (${extra} كلمة جديدة من القوائم الإضافية)`);
 
 const memory = new Map<string, boolean>();
-const inflight = new Map<string, Promise<boolean>>();
-const MEMORY_LIMIT = 50_000;
-
-const client = config.aiEnabled ? new Anthropic({ maxRetries: 0 }) : null;
+const MEMORY_LIMIT = 20_000;
+let client: Anthropic | null = null;
 
 const SYSTEM_PROMPT = `You judge words for an Arabic word-chain game played by Iraqi and Arab players.
 Decide whether the given text is a real, meaningful Arabic word.
@@ -69,7 +46,8 @@ function remember(key: string, valid: boolean) {
 }
 
 async function askAi(word: string): Promise<boolean | null> {
-  if (!client) return null;
+  if (!config.aiEnabled) return null;
+  client ??= new Anthropic({ apiKey: config.aiKey, maxRetries: 0 });
   try {
     const response = await client.beta.messages.create(
       {
@@ -118,30 +96,21 @@ async function askAi(word: string): Promise<boolean | null> {
 }
 
 async function lookup(key: string, original: string): Promise<boolean> {
-  try {
-    const cached = await words.findOne({ _id: key });
-    if (cached) return cached.valid;
-  } catch (err) {
-    console.error("[DB] فشل قراءة الكلمة:", err);
-  }
-
-  if (dictionary.has(key)) return true;
+  const [cached, known] = await Promise.all([
+    getWord(key).catch((err) => {
+      console.error("[DB] فشل قراءة الكلمة:", err);
+      return null;
+    }),
+    inDictionary(key),
+  ]);
+  if (cached !== null) return cached;
+  if (known) return true;
   if (!config.aiEnabled) return false;
 
   const verdict = await askAi(original);
-  if (verdict === null) {
-    // ما قدرنا نتأكد: ما نخزن النتيجة، ونطبق السياسة المختارة
-    return config.aiFailOpen;
-  }
-  try {
-    await words.updateOne(
-      { _id: key },
-      { $setOnInsert: { valid: verdict, source: "ai", createdAt: new Date() } },
-      { upsert: true },
-    );
-  } catch (err) {
-    console.error("[DB] فشل حفظ الكلمة:", err);
-  }
+  // ما قدرنا نتأكد: ما نخزن النتيجة، ونطبق السياسة المختارة
+  if (verdict === null) return config.aiFailOpen;
+  await putWord(key, verdict, "ai").catch((err) => console.error("[DB] فشل حفظ الكلمة:", err));
   return verdict;
 }
 
@@ -149,27 +118,15 @@ async function lookup(key: string, original: string): Promise<boolean> {
 export async function isValidWord(key: string, original: string): Promise<boolean> {
   const hit = memory.get(key);
   if (hit !== undefined) return hit;
-
-  let pending = inflight.get(key);
-  if (!pending) {
-    pending = lookup(key, original).finally(() => inflight.delete(key));
-    inflight.set(key, pending);
-  }
-  const valid = await pending;
-  remember(key, valid);
+  const valid = await lookup(key, original);
+  // الكلمات المرفوضة ما نخزنها، لأن المشرف ممكن يضيفها من مجموعة ثانية
+  if (valid) remember(key, valid);
   return valid;
 }
 
 /** إضافة كلمة يدوياً (valid=true) أو منعها (valid=false) */
 export async function setWord(key: string, valid: boolean): Promise<void> {
-  await words.updateOne(
-    { _id: key },
-    { $set: { valid, source: "manual", createdAt: new Date() } },
-    { upsert: true },
-  );
-  remember(key, valid);
-}
-
-export function inDictionary(key: string): boolean {
-  return dictionary.has(key);
+  await putWord(key, valid, "manual");
+  if (valid) remember(key, valid);
+  else memory.delete(key);
 }

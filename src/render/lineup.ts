@@ -1,4 +1,4 @@
-import { createCanvas, type Image } from "@napi-rs/canvas";
+import { createCanvas, type Image } from "../canvas.js";
 import { config } from "../config.js";
 import { alpha, colors, drawAvatar, fitName, font, ring, roundRect, rtlText, safeName, watermark } from "./common.js";
 
@@ -8,7 +8,7 @@ export interface LineupPlayer {
 }
 
 /** الصورة الأولى: ترتيب اللاعبين بعد التوزيع العشوائي */
-export function renderLineup(players: LineupPlayer[], levelName: string, accent: string = colors.red): Buffer {
+export function renderLineup(players: LineupPlayer[], levelName: string, accent: string = colors.red): Uint8Array {
   const W = 1280;
   const pad = 40;
   const gap = 24;

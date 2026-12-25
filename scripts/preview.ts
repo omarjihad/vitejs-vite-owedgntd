@@ -1,14 +1,20 @@
 // يولد صور تجريبية بمجلد preview/ علمود تشوف التصميم بدون تشغيل البوت
-import { createCanvas, loadImage } from "@napi-rs/canvas";
 import fs from "node:fs";
-process.env.BOT_TOKEN ||= "preview";
-process.env.BRAND_NAME ||= "كروب المشاهير";
+import { createCanvas, draw, loadImage, setupCanvas } from "../src/canvas.js";
+await setupCanvas(fs.readFileSync("node_modules/@resvg/resvg-wasm/index_bg.wasm"), async (f) => new Uint8Array(fs.readFileSync(`assets/fonts/${f}.ttf`)));
+const timed = async (name: string, fn: () => Uint8Array) => {
+  await draw(fn);
+  const t = performance.now();
+  const out = await draw(fn);
+  console.log(name, Math.round(performance.now() - t) + "ms", Math.round(out.length / 1024) + "KB");
+  fs.writeFileSync(`preview/${name}.png`, out);
+};
 const { safeName, FONT }  = await import("../src/render/common.js");
 const { renderLineup } = await import("../src/render/lineup.js");
 const { renderTurn } = await import("../src/render/turn.js");
 const { renderWinner } = await import("../src/render/winner.js");
 
-async function fake(color: string, letter: string) {
+const fake = (color: string, letter: string) => draw(() => {
   const c = createCanvas(256, 256);
   const g = c.getContext("2d");
   g.fillStyle = color;
@@ -19,24 +25,22 @@ async function fake(color: string, letter: string) {
   g.textBaseline = "middle";
   g.fillText(letter, 128, 134);
   return loadImage(c.toBuffer("image/png"));
-}
+});
 
 const names = ["𝙸𝙲 • 𝐷𝑒𝑚𝑜𝑛", "𝐒𝐀𝐒𝐔𝐊𝐄 🝁 MF", "BARON !", "علي الكرار 🔥", "ome3jiha6", "مستر مياو", "ꪜ Ismael", "Abdo", "حيدر", "xzsy11", "RT"];
 const colors = ["#e17076", "#faa774", "#a695e7", "#7bc862", "#6ec9cb", "#65aadd", "#ee7aae"];
 const players = await Promise.all(names.map(async (name, i) => ({ name, avatar: await fake(colors[i % 7], [...safeName(name)][0]) })));
 fs.mkdirSync("preview", { recursive: true });
 const { LEVELS } = await import("../src/config.js");
-fs.writeFileSync("preview/lineup.png", renderLineup(players, LEVELS[0].name, LEVELS[0].color));
+await timed("lineup", () => renderLineup(players, LEVELS[0].name, LEVELS[0].color));
 const letters = ["خ", "ب", "ج"];
-LEVELS.forEach((lv, i) =>
-  fs.writeFileSync(`preview/turn-${i + 1}.png`, renderTurn({ ...players[i], letter: letters[i], seconds: lv.seconds, levelName: lv.name, accent: lv.color, number: i + 1 })),
-);
-fs.writeFileSync("preview/winner.png", renderWinner(players[2].name, players[2].avatar));
+for (const [i, lv] of LEVELS.entries())
+  await timed(`turn-${i + 1}`, () => renderTurn({ ...players[i], letter: letters[i], seconds: lv.seconds, levelName: lv.name, accent: lv.color, number: i + 1 }));
+await timed("winner", () => renderWinner(players[2].name, players[2].avatar));
 console.log("✔ preview/");
 
 const { renderStats } = await import("../src/render/stats.js");
-fs.writeFileSync(
-  "preview/stats.png",
+await timed("stats", () =>
   renderStats({
     name: players[1].name,
     avatar: players[1].avatar,
@@ -66,10 +70,9 @@ const team = (t: 0 | 1, idx: number[]) => ({
 });
 const t1 = team(0, [0, 2, 4, 6, 8]);
 const t2 = team(1, [1, 3, 5, 7]);
-fs.writeFileSync("preview/teams.png", renderTeams([t1, t2], LEVELS[0].name, LEVELS[0].color));
-fs.writeFileSync("preview/team-winner.png", renderTeamWinner(t1, 2));
-fs.writeFileSync(
-  "preview/turn-team.png",
+await timed("teams", () => renderTeams([t1, t2], LEVELS[0].name, LEVELS[0].color));
+await timed("team-winner", () => renderTeamWinner(t1, 2));
+await timed("turn-team", () =>
   renderTurn({ name: t1.name, avatar: players[0].avatar, group: t1.players.map((p) => p.avatar), letter: "ر", seconds: 2.3, levelName: "المستوى الأسطوري", accent: "#d946ef", number: 0, team: { name: t1.name, color: t1.color } }),
 );
 console.log("✔ preview/teams.png");
@@ -77,8 +80,7 @@ console.log("✔ preview/teams.png");
 const { renderTitles } = await import("../src/render/titles.js");
 const { TITLES } = await import("../src/titles.js");
 const demo = { gamesPlayed: 30, wins: 4, words: 240, fastestMs: 1500, bestWinStreak: 2, longestWordLen: 9, bestWordsInGame: 7, flawlessWins: 1, bigWins: 0 };
-fs.writeFileSync(
-  "preview/titles.png",
+await timed("titles", () =>
   renderTitles(players[1].name, players[1].avatar, TITLES.map((t) => { const [current, target] = t.progress(demo as any); return { emoji: t.emoji, name: t.name, how: t.how, earned: current >= target, current, target }; })),
 );
 console.log("✔ preview/titles.png");

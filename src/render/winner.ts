@@ -1,4 +1,4 @@
-import { createCanvas, type Image } from "@napi-rs/canvas";
+import { createCanvas, type Image } from "../canvas.js";
 import { config } from "../config.js";
 import { colors, drawAvatar, fitName, font, ring, rtlText, safeName, watermark } from "./common.js";
 
@@ -12,7 +12,7 @@ function seeded(seed: number) {
 }
 
 /** الصورة الثالثة: الفائز */
-export function renderWinner(name: string, avatar: Image): Buffer {
+export function renderWinner(name: string, avatar: Image): Uint8Array {
   const W = 1200;
   const H = 1200;
   const canvas = createCanvas(W, H);

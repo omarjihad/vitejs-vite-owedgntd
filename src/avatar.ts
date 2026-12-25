@@ -1,4 +1,4 @@
-import { createCanvas, loadImage, type Image } from "@napi-rs/canvas";
+import { createCanvas, draw, loadImage, type Image } from "./canvas.js";
 import type { Api } from "grammy";
 import { config } from "./config.js";
 import { FONT, safeName } from "./render/common.js";
@@ -10,7 +10,7 @@ const TTL = 30 * 60_000;
 /** نفس ألوان تيليجرام للحسابات الي ما عندها صورة */
 const PALETTE = ["#e17076", "#faa774", "#a695e7", "#7bc862", "#6ec9cb", "#65aadd", "#ee7aae"];
 
-async function defaultAvatar(userId: number, name: string): Promise<Image> {
+const defaultAvatar = (userId: number, name: string): Promise<Image> => draw(() => {
   const size = 256;
   const canvas = createCanvas(size, size);
   const ctx = canvas.getContext("2d");
@@ -27,7 +27,7 @@ async function defaultAvatar(userId: number, name: string): Promise<Image> {
   ctx.textBaseline = "middle";
   ctx.fillText(initial, size / 2, size / 2 + 6);
   return loadImage(canvas.toBuffer("image/png"));
-}
+});
 
 function shade(hex: string, amount: number): string {
   const n = Number.parseInt(hex.slice(1), 16);
@@ -47,11 +47,11 @@ export async function getAvatar(api: Api, userId: number, name: string): Promise
     const photos = await api.getUserProfilePhotos(userId, { limit: 1 });
     const sizes = photos.photos[0];
     if (sizes?.length) {
-      const best = sizes.find((s) => s.width >= 320) ?? sizes[sizes.length - 1];
+      const best = sizes.find((s) => s.width >= 300) ?? sizes[sizes.length - 1];
       const file = await api.getFile(best.file_id);
       if (file.file_path) {
-        const res = await fetch(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`);
-        if (res.ok) img = await loadImage(Buffer.from(await res.arrayBuffer()));
+        const res = await fetch(`${config.apiRoot}/file/bot${config.botToken}/${file.file_path}`);
+        if (res.ok) img = await loadImage(new Uint8Array(await res.arrayBuffer()));
       }
     }
   } catch (err) {
@@ -59,6 +59,7 @@ export async function getAvatar(api: Api, userId: number, name: string): Promise
   }
 
   img ??= await defaultAvatar(userId, name);
+  if (cache.size > 150) cache.clear();
   cache.set(userId, { img, at: Date.now() });
   return img;
 }

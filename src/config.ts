@@ -1,46 +1,55 @@
-import "dotenv/config";
-
-function required(name: string): string {
-  const value = process.env[name]?.trim();
-  if (!value) throw new Error(`متغير البيئة ${name} مطلوب (شوف .env.example)`);
-  return value;
-}
-
-function int(name: string, fallback: number): number {
-  const n = Number.parseInt(process.env[name] ?? "", 10);
-  return Number.isFinite(n) ? n : fallback;
-}
-
+/** إعدادات البوت: القيم تجي من wrangler.jsonc (vars) ومن الأسرار بلوحة Cloudflare */
 export const config = {
-  botToken: required("BOT_TOKEN"),
-  mongoUri: process.env.MONGODB_URI?.trim() || "mongodb://127.0.0.1:27017",
-  mongoDb: process.env.MONGODB_DB?.trim() || "tamreer",
+  botToken: "",
+  /** يتغير بس وقت الفحص المحلي */
+  apiRoot: "https://api.telegram.org",
 
-  aiEnabled: Boolean(process.env.ANTHROPIC_API_KEY?.trim()),
-  aiModel: process.env.AI_MODEL?.trim() || "claude-haiku-4-5",
-  aiFailOpen: (process.env.AI_FAIL_OPEN ?? "true").toLowerCase() !== "false",
-  aiTimeoutMs: int("AI_TIMEOUT_MS", 6000),
+  aiKey: "",
+  aiEnabled: false,
+  aiModel: "claude-haiku-4-5",
+  aiFailOpen: true,
+  aiTimeoutMs: 6000,
 
   /** أرقام حسابات مالكي البوت (يكدرون يضيفون ويحذفون كلمات) */
-  adminIds: new Set(
-    (process.env.BOT_ADMIN_IDS ?? "")
+  adminIds: new Set<number>(),
+  brandName: "كروب المشاهير",
+
+  minPlayers: 2,
+  maxPlayers: 20,
+  turnsPerLevel: 6,
+  /** مهلة إضافية صغيرة تعوض تأخير الشبكة */
+  graceMs: 700,
+  /** إلغاء الجولة تلقائياً إذا ما بدأت خلال هالمدة */
+  lobbyTimeoutMs: 10 * 60_000,
+};
+
+export function loadConfig(env: object): void {
+  const e = env as Record<string, unknown>;
+  const str = (k: string) => (typeof e[k] === "string" ? (e[k] as string).trim() : "");
+  const int = (k: string, fallback: number) => {
+    const n = Number.parseInt(str(k), 10);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  config.botToken = str("BOT_TOKEN");
+  config.apiRoot = str("TELEGRAM_API_ROOT") || "https://api.telegram.org";
+  config.aiKey = str("ANTHROPIC_API_KEY");
+  config.aiEnabled = Boolean(config.aiKey);
+  config.aiModel = str("AI_MODEL") || "claude-haiku-4-5";
+  config.aiFailOpen = str("AI_FAIL_OPEN").toLowerCase() !== "false";
+  config.aiTimeoutMs = int("AI_TIMEOUT_MS", 6000);
+  config.adminIds = new Set(
+    str("BOT_ADMIN_IDS")
       .split(",")
       .map((s) => Number.parseInt(s.trim(), 10))
       .filter(Number.isFinite),
-  ),
-  /** منفذ فحص الصحة للاستضافات المجانية مثل Render */
-  port: process.env.PORT ? int("PORT", 0) : null,
-
-  brandName: process.env.BRAND_NAME?.trim() || "CLOVER",
-
-  minPlayers: Math.max(2, int("MIN_PLAYERS", 2)),
-  maxPlayers: Math.min(30, int("MAX_PLAYERS", 20)),
-  turnsPerLevel: Math.max(1, int("TURNS_PER_LEVEL", 6)),
-  /** مهلة إضافية صغيرة تعوض تأخير الشبكة */
-  graceMs: int("GRACE_MS", 700),
-  /** إلغاء الجولة تلقائياً إذا ما بدأت خلال هالمدة */
-  lobbyTimeoutMs: int("LOBBY_TIMEOUT_MIN", 10) * 60_000,
-};
+  );
+  config.brandName = str("BRAND_NAME") || "كروب المشاهير";
+  config.minPlayers = Math.max(2, int("MIN_PLAYERS", 2));
+  config.maxPlayers = Math.min(30, int("MAX_PLAYERS", 20));
+  config.turnsPerLevel = Math.max(1, int("TURNS_PER_LEVEL", 6));
+  config.graceMs = int("GRACE_MS", 700);
+  config.lobbyTimeoutMs = int("LOBBY_TIMEOUT_MIN", 10) * 60_000;
+}
 
 /** مستويات اللعبة: كل TURNS_PER_LEVEL أسئلة ينزل الوقت 4 ثواني */
 export const LEVELS = [

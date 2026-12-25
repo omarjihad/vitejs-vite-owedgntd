@@ -1,4 +1,4 @@
-import type { Image } from "@napi-rs/canvas";
+import { draw, type Image } from "./canvas.js";
 import { InlineKeyboard, InputFile, type Api } from "grammy";
 import type { ReactionTypeEmoji, User } from "grammy/types";
 import {
@@ -12,7 +12,7 @@ import {
 } from "./arabic.js";
 import { getAvatar } from "./avatar.js";
 import { config, levelForTurn } from "./config.js";
-import { games as gamesDb, users, type UserStats } from "./db.js";
+import { getUsers, saveGame, type PlayerResult } from "./db.js";
 import { renderLineup } from "./render/lineup.js";
 import { renderTeams, renderTeamWinner, TEAM_STYLE, type TeamView } from "./render/teams.js";
 import { renderTurn } from "./render/turn.js";
@@ -50,7 +50,7 @@ interface Turn {
   letter: string;
   startedAt: number;
   deadline: number;
-  timer?: NodeJS.Timeout;
+  timer?: ReturnType<typeof setTimeout>;
   /** عدد الكلمات الي دا تنفحص هسه */
   pending: number;
   expiredWhileChecking: boolean;
@@ -73,21 +73,30 @@ export function mention(p: { id: number; name: string }): string {
   return `<a href="tg://user?id=${p.id}">${escapeHtml(p.name)}</a>`;
 }
 
-/** كل الجولات الشغالة: جولة وحدة لكل مجموعة */
-export const activeGames = new Map<number, Game>();
+/** الغرفة (Durable Object): وحدة لكل مجموعة، تحفظ الجولة وتوقظها بوقتها */
+export interface Room {
+  game: Game | null;
+  save(): void;
+}
+
+type Subject = { player?: Player; team?: 0 | 1 };
 
 export class Game {
   state: State = "lobby";
   readonly players = new Map<number, Player>();
   order: Player[] = [];
   lobbyMessageId?: number;
-  private lobbyTimer?: NodeJS.Timeout;
+  private lobbyDeadline = 0;
+  /** الدور الي دا يتجهز (صورته بعدها ما اندزت) */
+  private next: { subject: Subject; letter: string } | null = null;
+  /** الجولة رجعت من الذاكرة المحفوظة بعد إعادة تشغيل */
+  private restored = false;
   private turn?: Turn;
   private turnNumber = 0;
   private usedWords = new Set<string>();
   private notes: string[] = [];
   private log: { userId: number; word: string; ms: number }[] = [];
-  private startedAt = new Date();
+  private startedAt = Date.now();
   /** null = صاحب الجولة بعده ما اختار النوع */
   mode: Mode | null = null;
   /** بوضع الفرق: بطاقة تخطي وحدة لكل فريق */
@@ -95,6 +104,7 @@ export class Game {
 
   constructor(
     private readonly api: Api,
+    private readonly room: Room,
     readonly chatId: number,
     readonly owner: { id: number; name: string },
     mode: Mode | null = null,
@@ -189,15 +199,28 @@ export class Game {
     this.armLobbyTimeout();
   }
 
+  private refreshing = false;
+  private dirty = false;
+  /** تحديث رسالة الانضمام: وحدة وحدة، علمود ما يطلع عدد قديم إذا انضموا سوية */
   async refreshLobby(): Promise<void> {
-    if (!this.lobbyMessageId || this.state !== "lobby" || !this.mode) return;
-    await this.api
-      .editMessageText(this.chatId, this.lobbyMessageId, this.lobbyText(), {
-        parse_mode: "HTML",
-        reply_markup: this.lobbyKeyboard(),
-        link_preview_options: { is_disabled: true },
-      })
-      .catch(() => {});
+    this.room.save();
+    this.dirty = true;
+    if (this.refreshing) return;
+    this.refreshing = true;
+    try {
+      while (this.dirty && this.lobbyMessageId && this.state === "lobby" && this.mode) {
+        this.dirty = false;
+        await this.api
+          .editMessageText(this.chatId, this.lobbyMessageId, this.lobbyText(), {
+            parse_mode: "HTML",
+            reply_markup: this.lobbyKeyboard(),
+            link_preview_options: { is_disabled: true },
+          })
+          .catch(() => {});
+      }
+    } finally {
+      this.refreshing = false;
+    }
   }
 
   async repostLobby(): Promise<void> {
@@ -208,16 +231,96 @@ export class Game {
   }
 
   private armLobbyTimeout() {
-    clearTimeout(this.lobbyTimer);
-    this.lobbyTimer = setTimeout(() => {
-      if (this.state !== "lobby") return;
+    this.lobbyDeadline = Date.now() + config.lobbyTimeoutMs;
+    this.room.save();
+  }
+
+  // ───────────── الحفظ والاستيقاظ ─────────────
+
+  /** شنو الوقت الي لازم الغرفة تصحى بيه (احتياط، المؤقت العادي يشتغل قبله) */
+  wakeAt(): number {
+    if (this.state === "lobby") return this.lobbyDeadline;
+    if (this.state === "playing" && this.turn && !this.turn.done) return this.turn.deadline + 1500;
+    return Date.now() + 25_000;
+  }
+
+  async wake(): Promise<void> {
+    const now = Date.now();
+    if (this.state === "lobby") {
+      if (now < this.lobbyDeadline - 100) return;
       this.dispose();
-      if (this.lobbyMessageId) {
-        this.api
+      if (this.lobbyMessageId)
+        await this.api
           .editMessageText(this.chatId, this.lobbyMessageId, "⌛ انتهت مهلة الجولة لأن ما أحد بدأها.")
           .catch(() => {});
-      }
-    }, config.lobbyTimeoutMs);
+      return;
+    }
+    const again = this.restored;
+    this.restored = false;
+    if (this.state === "starting" && again) {
+      this.state = "lobby";
+      await this.start();
+    } else if (this.state === "playing") {
+      const t = this.turn;
+      if (t && !t.done) {
+        if (now > t.deadline + 1000) this.onTimeout(t);
+      } else if (this.next && again) await this.beginTurn(this.next.subject, this.next.letter);
+    }
+  }
+
+  snapshot() {
+    const who = (x: Subject) => ({ player: x.player?.id, team: x.team });
+    return {
+      state: this.state,
+      owner: this.owner,
+      mode: this.mode,
+      players: [...this.players.values()].map(({ avatar: _, ...p }) => p),
+      order: this.order.map((p) => p.id),
+      lobbyMessageId: this.lobbyMessageId,
+      lobbyDeadline: this.lobbyDeadline,
+      turnNumber: this.turnNumber,
+      usedWords: [...this.usedWords],
+      notes: this.notes,
+      log: this.log,
+      startedAt: this.startedAt,
+      teamSkip: this.teamSkip,
+      turn: this.turn && !this.turn.done
+        ? { ...who(this.turn), letter: this.turn.letter, startedAt: this.turn.startedAt, deadline: this.turn.deadline }
+        : null,
+      next: this.next ? { ...who(this.next.subject), letter: this.next.letter } : null,
+    };
+  }
+
+  static restore(api: Api, room: Room, chatId: number, s: ReturnType<Game["snapshot"]>): Game {
+    const g = new Game(api, room, chatId, s.owner, s.mode);
+    for (const p of s.players) g.players.set(p.id, p);
+    const get = (id?: number) => (id === undefined ? undefined : g.players.get(id));
+    g.state = s.state;
+    g.order = s.order.map((id) => g.players.get(id)!);
+    g.lobbyMessageId = s.lobbyMessageId;
+    g.lobbyDeadline = s.lobbyDeadline;
+    g.turnNumber = s.turnNumber;
+    g.usedWords = new Set(s.usedWords);
+    g.notes = s.notes;
+    g.log = s.log;
+    g.startedAt = s.startedAt;
+    g.teamSkip = s.teamSkip;
+    g.next = s.next ? { subject: { player: get(s.next.player), team: s.next.team }, letter: s.next.letter } : null;
+    g.restored = true;
+    if (s.turn) g.armTurn({ player: get(s.turn.player), team: s.turn.team }, s.turn.letter, s.turn.startedAt, s.turn.deadline);
+    return g;
+  }
+
+  private armTurn(subject: Subject, letter: string, startedAt: number, deadline: number) {
+    const turn: Turn = { ...subject, letter, startedAt, deadline, pending: 0, expiredWhileChecking: false, done: false };
+    turn.timer = setTimeout(() => this.onTimeout(turn), Math.max(0, deadline - Date.now()));
+    this.turn = turn;
+  }
+
+  private async loadAvatars(): Promise<void> {
+    await Promise.all(
+      this.order.filter((p) => !p.avatar).map(async (p) => void (p.avatar = await getAvatar(this.api, p.id, p.name))),
+    );
   }
 
   // ───────────── بدء اللعبة ─────────────
@@ -225,8 +328,8 @@ export class Game {
   async start(): Promise<void> {
     if (this.state !== "lobby") return;
     this.state = "starting";
-    clearTimeout(this.lobbyTimer);
-    this.startedAt = new Date();
+    this.startedAt = Date.now();
+    this.room.save();
 
     if (this.lobbyMessageId) {
       const started =
@@ -259,19 +362,15 @@ export class Game {
       this.order = order;
     }
 
-    await Promise.all(
-      order.map(async (p) => {
-        p.avatar = await getAvatar(this.api, p.id, p.name);
-      }),
-    );
+    await this.loadAvatars();
     if (this.isOver()) return;
 
     const lv = levelForTurn(0);
-    let image: Buffer;
+    let image: Uint8Array;
     let caption: string;
     if (this.mode === "team") {
       const views = this.teamViews();
-      image = renderTeams(views, lv.name, lv.color);
+      image = await draw(() => renderTeams(views, lv.name, lv.color));
       caption =
         "📋 <b>توزيع الفرق</b>\n\n" +
         ([0, 1] as const)
@@ -286,10 +385,12 @@ export class Game {
           .join("\n\n") +
         "\n\n🔗 الدور للفريق كله: أي لاعب يكتب كلمة صحيحة تعبر للفريق الثاني.\n🃏 لكل فريق بطاقة تخطي وحدة، والفريق الي يخلص وقته بدون بطاقة يخسر!";
     } else {
-      image = renderLineup(
-        this.order.map((p) => ({ name: p.name, avatar: p.avatar! })),
-        lv.name,
-        lv.color,
+      image = await draw(() =>
+        renderLineup(
+          this.order.map((p) => ({ name: p.name, avatar: p.avatar! })),
+          lv.name,
+          lv.color,
+        ),
       );
       caption =
         (this.mode === "duel" ? "⚔️ <b>تحدي</b>\n\n" : "📋 <b>ترتيب اللاعبين</b>\n\n") +
@@ -303,10 +404,11 @@ export class Game {
     });
 
     this.state = "playing";
+    this.next = { subject: this.mode === "team" ? { team: 0 } : { player: this.order[0] }, letter: randomLetter() };
+    this.room.save();
     await sleep(3000);
     if (this.isOver()) return;
-    if (this.mode === "team") await this.beginTurn({ team: 0 }, randomLetter());
-    else await this.beginTurn({ player: this.order[0] }, randomLetter());
+    await this.beginTurn(this.next.subject, this.next.letter);
   }
 
   private teamViews(alive = false): [TeamView, TeamView] {
@@ -342,14 +444,17 @@ export class Game {
     return this.order.filter((p) => p.team === team);
   }
 
-  private async beginTurn(subject: { player?: Player; team?: 0 | 1 }, letter: string): Promise<void> {
+  private async beginTurn(subject: Subject, letter: string): Promise<void> {
     if (this.isOver()) return;
+    this.next = { subject, letter };
+    this.room.save();
+    await this.loadAvatars();
     const level = levelForTurn(this.turnNumber, this.mode === "team");
     const shown = displayLetter(letter);
     const { player, team } = subject;
     const style = team !== undefined ? TEAM_STYLE[team] : null;
 
-    const image = renderTurn(
+    const image = await draw(() => renderTurn(
       style && team !== undefined
         ? {
             name: style.name,
@@ -371,7 +476,7 @@ export class Game {
             accent: level.color,
             number: this.order.indexOf(player!) + 1,
           },
-    );
+    ));
 
     const header = this.notes.length ? this.notes.join("\n") + "\n\n" : "";
     this.notes = [];
@@ -391,18 +496,9 @@ export class Game {
     if (this.isOver()) return;
 
     const startedAt = Date.now();
-    const turn: Turn = {
-      player,
-      team,
-      letter,
-      startedAt,
-      deadline: startedAt + level.seconds * 1000 + config.graceMs,
-      pending: 0,
-      expiredWhileChecking: false,
-      done: false,
-    };
-    turn.timer = setTimeout(() => this.onTimeout(turn), turn.deadline - startedAt);
-    this.turn = turn;
+    this.next = null;
+    this.armTurn(subject, letter, startedAt, startedAt + level.seconds * 1000 + config.graceMs);
+    this.room.save();
   }
 
   /** هل هذا اللاعب يكدر يجاوب هسه؟ (رسائله تنحسب كلمات مو أوامر) */
@@ -565,6 +661,7 @@ export class Game {
   private async finish(winners: Player[], team?: 0 | 1): Promise<void> {
     if (this.isOver()) return;
     this.dispose();
+    await this.loadAvatars();
 
     const notes = this.notes.length ? this.notes.join("\n") + "\n\n" : "";
     this.notes = [];
@@ -581,7 +678,7 @@ export class Game {
         `\n\n✍️ كلمات الفريق: ${words}\n` +
         (mvp.words ? `⭐ نجم الفريق: ${mention(mvp)}\n` : "") +
         `🔢 مجموع الكلمات بالجولة: ${this.log.length}`;
-      const image = renderTeamWinner(this.teamViews()[team], mvp.words ? this.teamMembers(team).indexOf(mvp) : -1);
+      const image = await draw(() => renderTeamWinner(this.teamViews()[team], mvp.words ? this.teamMembers(team).indexOf(mvp) : -1));
       await this.api
         .sendPhoto(this.chatId, new InputFile(image, "team-winner.png"), { caption, parse_mode: "HTML" })
         .catch((e) => console.error("[Game] فشل إرسال صورة الفريق الفائز:", e));
@@ -595,7 +692,7 @@ export class Game {
         `⚡ متوسط السرعة: ${avg} ث\n` +
         `🚀 أسرع إجابة: ${fastest} ث\n` +
         `🔢 مجموع الكلمات بالجولة: ${this.log.length}`;
-      const image = renderWinner(winner.name, winner.avatar!);
+      const image = await draw(() => renderWinner(winner.name, winner.avatar!));
       await this.api
         .sendPhoto(this.chatId, new InputFile(image, "winner.png"), { caption, parse_mode: "HTML" })
         .catch((e) => console.error("[Game] فشل إرسال صورة الفائز:", e));
@@ -627,66 +724,39 @@ export class Game {
   /** يحفظ النتائج ويرجع الألقاب الجديدة لكل لاعب */
   private async saveResults(winners: Player[]): Promise<{ player: Player; titles: Title[] }[]> {
     const winnerIds = new Set(winners.map((w) => w.id));
-    const now = new Date();
     const ids = this.order.map((p) => p.id);
-    const existing = new Map((await users.find({ _id: { $in: ids } }).toArray()).map((u) => [u._id, u]));
+    const existing = await getUsers(ids);
     const newTitles: { player: Player; titles: Title[] }[] = [];
 
-    const ops = this.order.map((p) => {
-      const old: Partial<UserStats> = existing.get(p.id) ?? {};
+    const results = this.order.map((p): PlayerResult => {
+      const old = existing.get(p.id);
       const won = winnerIds.has(p.id);
-      const winStreak = won ? (old.winStreak ?? 0) + 1 : 0;
-      const longestLen = [...normalizeWord(p.longestWord)].length;
-      const better = longestLen > (old.longestWordLen ?? 0);
+      const winStreak = won ? (old?.winStreak ?? 0) + 1 : 0;
+      const longestWordLen = [...normalizeWord(p.longestWord)].length;
+      const flawless = won && p.skipsUsed === 0;
+      const big = won && this.order.length >= 8;
+      const fastest = [p.fastestMs, old?.fastestMs].filter((x): x is number => x != null);
       const merged = {
-        gamesPlayed: (old.gamesPlayed ?? 0) + 1,
-        wins: (old.wins ?? 0) + (won ? 1 : 0),
-        words: (old.words ?? 0) + p.words,
-        fastestMs:
-          p.fastestMs === null ? old.fastestMs : Math.min(p.fastestMs, old.fastestMs ?? Number.POSITIVE_INFINITY),
-        bestWinStreak: Math.max(old.bestWinStreak ?? 0, winStreak),
-        longestWordLen: better ? longestLen : (old.longestWordLen ?? 0),
-        bestWordsInGame: Math.max(old.bestWordsInGame ?? 0, p.words),
-        flawlessWins: (old.flawlessWins ?? 0) + (won && p.skipsUsed === 0 ? 1 : 0),
-        bigWins: (old.bigWins ?? 0) + (won && this.order.length >= 8 ? 1 : 0),
+        gamesPlayed: (old?.gamesPlayed ?? 0) + 1,
+        wins: (old?.wins ?? 0) + (won ? 1 : 0),
+        words: (old?.words ?? 0) + p.words,
+        fastestMs: fastest.length ? Math.min(...fastest) : null,
+        bestWinStreak: Math.max(old?.bestWinStreak ?? 0, winStreak),
+        longestWordLen: Math.max(old?.longestWordLen ?? 0, longestWordLen),
+        bestWordsInGame: Math.max(old?.bestWordsInGame ?? 0, p.words),
+        flawlessWins: (old?.flawlessWins ?? 0) + (flawless ? 1 : 0),
+        bigWins: (old?.bigWins ?? 0) + (big ? 1 : 0),
       };
-      const had = new Set(old.titles ?? []);
-      const fresh = earnedTitles(merged).filter((t) => !had.has(t.id));
+      const had = old?.titles ?? [];
+      const fresh = earnedTitles(merged).filter((t) => !had.includes(t.id));
       if (fresh.length) newTitles.push({ player: p, titles: fresh });
-
+      const { id, name, username, words, totalMs, fastestMs, eliminated, skipsUsed, longestWord } = p;
       return {
-        updateOne: {
-          filter: { _id: p.id },
-          update: {
-            $set: {
-              name: p.name,
-              username: p.username,
-              updatedAt: now,
-              winStreak,
-              bestWinStreak: merged.bestWinStreak,
-              bestWordsInGame: merged.bestWordsInGame,
-              ...(better ? { longestWord: p.longestWord, longestWordLen: longestLen } : {}),
-            },
-            $setOnInsert: { createdAt: now },
-            $inc: {
-              gamesPlayed: 1,
-              wins: won ? 1 : 0,
-              words: p.words,
-              totalResponseMs: p.totalMs,
-              eliminations: p.eliminated ? 1 : 0,
-              flawlessWins: won && p.skipsUsed === 0 ? 1 : 0,
-              bigWins: won && this.order.length >= 8 ? 1 : 0,
-              skipsUsed: p.skipsUsed,
-            },
-            ...(fresh.length ? { $addToSet: { titles: { $each: fresh.map((t) => t.id) } } } : {}),
-            ...(p.fastestMs !== null ? { $min: { fastestMs: p.fastestMs } } : {}),
-          },
-          upsert: true,
-        },
+        id, name, username, words, totalMs, fastestMs, eliminated, skipsUsed, longestWord,
+        won, longestWordLen, winStreak, flawless, big, titles: [...had, ...fresh.map((t) => t.id)],
       };
     });
-    await users.bulkWrite(ops);
-    await gamesDb.insertOne({
+    await saveGame(results, {
       chatId: this.chatId,
       ownerId: this.owner.id,
       players: ids,
@@ -695,7 +765,7 @@ export class Game {
       mode: this.mode ?? "solo",
       words: this.log,
       startedAt: this.startedAt,
-      endedAt: now,
+      endedAt: Date.now(),
     });
     return newTitles;
   }
@@ -714,12 +784,12 @@ export class Game {
 
   private dispose() {
     this.state = "ended";
-    clearTimeout(this.lobbyTimer);
     if (this.turn) {
       this.turn.done = true;
       clearTimeout(this.turn.timer);
     }
-    if (activeGames.get(this.chatId) === this) activeGames.delete(this.chatId);
+    if (this.room.game === this) this.room.game = null;
+    this.room.save();
   }
 
   private async react(messageId: number, emoji: ReactionTypeEmoji["emoji"]) {

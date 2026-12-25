@@ -1,17 +1,4 @@
-import { GlobalFonts, type Image, type SKRSContext2D } from "@napi-rs/canvas";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const fontsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../assets/fonts");
-GlobalFonts.registerFromPath(path.join(fontsDir, "Cairo_500Medium.ttf"), "Cairo");
-GlobalFonts.registerFromPath(path.join(fontsDir, "Cairo_700Bold.ttf"), "Cairo");
-GlobalFonts.registerFromPath(path.join(fontsDir, "Cairo_900Black.ttf"), "Cairo");
-// خطوط احتياطية علمود الأسماء المزخرفة (𝐒𝐀𝐒𝐔𝐊𝐄، 𝙸𝙲 • 𝐷𝑒𝑚𝑜𝑛) والرموز والإيموجي
-GlobalFonts.registerFromPath(path.join(fontsDir, "NotoSans_700Bold.ttf"), "Noto Sans");
-GlobalFonts.registerFromPath(path.join(fontsDir, "NotoSansMath_400Regular.ttf"), "Noto Sans Math");
-GlobalFonts.registerFromPath(path.join(fontsDir, "NotoSansSymbols_700Bold.ttf"), "Noto Sans Symbols");
-GlobalFonts.registerFromPath(path.join(fontsDir, "NotoSansSymbols2_400Regular.ttf"), "Noto Sans Symbols 2");
-GlobalFonts.registerFromPath(path.join(fontsDir, "NotoEmoji_700Bold.ttf"), "Noto Emoji");
+import { type Image, type SKRSContext2D } from "../canvas.js";
 
 export const FONT = `Cairo, "Noto Sans", "Noto Sans Math", "Noto Sans Symbols", "Noto Sans Symbols 2", "Noto Emoji"`;
 
@@ -141,7 +128,7 @@ export function rtlText(
   text: string,
   x: number,
   y: number,
-  align: CanvasTextAlign = "center",
+  align: "left" | "right" | "center" = "center",
 ) {
   ctx.direction = "rtl";
   ctx.textAlign = align;

@@ -1,4 +1,4 @@
-import { createCanvas, type Image } from "@napi-rs/canvas";
+import { createCanvas, type Image } from "../canvas.js";
 import { config } from "../config.js";
 import { alpha, colors, drawAvatar, fitName, fitText, font, ring, roundRect, rtlText, safeName, watermark } from "./common.js";
 
@@ -12,7 +12,7 @@ export interface TitleCardItem {
 }
 
 /** صورة الألقاب: المحصلة ذهبية فوق، والباقية رمادية وتحت كل وحدة شلون تحصلها ووين وصلت */
-export function renderTitles(name: string, avatar: Image, items: TitleCardItem[]): Buffer {
+export function renderTitles(name: string, avatar: Image, items: TitleCardItem[]): Uint8Array {
   const W = 1000;
   const pad = 40;
   const gap = 18;
